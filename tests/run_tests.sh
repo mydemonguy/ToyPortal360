@@ -25,6 +25,9 @@ else
 	echo "(skipping big-endian run: powerpc-linux-gnu-g++-11 / qemu-ppc not installed)"
 fi
 
+echo "== RGH launcher (made-up game and title update)"
+python3 tests/test_rgh_launcher.py
+
 if command -v powerpc-linux-gnu-g++-11 >/dev/null && command -v qemu-ppc >/dev/null; then
 	echo "== Xbox layer end-to-end (powerpc, fake Xbox runtime)"
 	powerpc-linux-gnu-g++-11 -std=gnu++98 -O1 -Wall -Wno-unknown-pragmas -static -pthread -Itests/xdk_stub \
@@ -63,4 +66,8 @@ if command -v powerpc-linux-gnu-gcc-11 >/dev/null && command -v qemu-ppc >/dev/n
 	d=$(mktemp -d); qemu-ppc build/run_xex build/forge-sideload/ToyPortal360.xex modules "$d"
 	echo "== the Peer Pressure .xex drawing the character grid over a game's frames (fake VdSwap)"
 	d=$(mktemp -d); qemu-ppc build/run_xex build/forge-sideload/ToyPortal360.xex grid "$d"
+	echo "== the Peer Pressure .xex: steady grid, and each Disney Infinity game's own pieces"
+	d=$(mktemp -d); qemu-ppc build/run_xex build/forge-sideload/ToyPortal360.xex steady "$d" 4256081E "Infinity, 105 figures"
+	d=$(mktemp -d); qemu-ppc build/run_xex build/forge-sideload/ToyPortal360.xex steady "$d" 4256082C "Infinity, 232 figures"
+	d=$(mktemp -d); qemu-ppc build/run_xex build/forge-sideload/ToyPortal360.xex steady "$d" 42560832 "Infinity, 322 figures"
 fi

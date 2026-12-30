@@ -1,0 +1,77 @@
+ToyPortal360 on an RGH or JTAG console - setup
+==============================================
+
+Lets a game use virtual figures instead of a real portal, toy pad or base, on
+a console without Peer Pressure. You make a second copy of the game's
+default.xex that loads the plugin first. The original stays as it is, and
+starting it plays the game without the plugin.
+
+Tested on an RGH console (Aurora 0.7b) with:
+  Disney Infinity       4256081E, title update 3 (tu0000001a)
+  Disney Infinity 2.0   4256082C, no title update
+  Disney Infinity 3.0   42560832, title update 14 (tu0000000e)
+Other games should work the same way but haven't been tried. The script says
+so and saves nothing if a game doesn't suit it.
+
+What you need
+-------------
+- An RGH or JTAG Xbox 360 with an internal hard drive.
+- The game extracted to a folder with a default.xex in it (not Games on
+  Demand, not an .iso).
+- A PC with Python 3.8 or newer: pip install cryptography
+- The retail XEX key (32 hex digits). It isn't included here.
+- A way to copy files to the console, such as FTP.
+
+1. Put the plugin on the console
+--------------------------------
+Make the folder Hdd1:\ToyPortal and copy the Peer Pressure build of the
+plugin into it under this name:
+
+  Hdd1:\ToyPortal\ToyPortal360.xex
+
+(ToyPortal360-PeerPressure.xex from the download, renamed.) Not the DashLaunch
+build. Leave DashLaunch's launch.ini alone: no plugin line is needed.
+
+2. Make the second .xex
+-----------------------
+Copy to the PC:
+  - default.xex from the game's folder
+  - the game's title update, if the console has one, from
+    Hdd1:\Content\0000000000000000\<title ID>\000B0000\
+    (a file with a name like tu0000000e_00000000)
+
+Then run:
+
+  python make_launcher.py default.xex --update tu0000000e_00000000 --key <key>
+
+Leave out --update if there is no title update. Don't leave it out if there is
+one: the game then gets the update's files with the old program and crashes.
+
+3. Copy it next to the original
+-------------------------------
+Copy the new default_toyportal.xex into the game's folder, next to default.xex.
+Don't rename it to default.xex: the console would patch it a second time.
+
+Start default_toyportal.xex from Aurora's File Manager. A pop-up says the
+plugin is ready when the game looks for its portal.
+
+If you install or remove a title update later, make the file again.
+
+4. Start it from the cover (Aurora, Disney Infinity only)
+---------------------------------------------------------
+Copy the folder ToyPortalCovers to Hdd1:\Aurora\User\Scripts\Utility\ and run
+"Toy Portal covers" from Aurora's utility scripts. Choose "Toy Portal", then
+"Reload now". Run it again and choose "Original game" to go back. It changes
+one field of Aurora's own game list, through Aurora. Scanning for games again
+may add a second cover for the original.
+
+Buttons
+-------
+  LB + RB + Back   menu
+  LB + RB + Y      character grid
+  LB + RB + Y      again, with the grid open: another way of drawing it
+
+To remove it all
+----------------
+Set the covers back, then delete default_toyportal.xex from the game's folder,
+Hdd1:\ToyPortal (your figure files are in it) and the ToyPortalCovers script.

@@ -388,6 +388,29 @@ static void place_path(ToyKind kind, const char* path, int pad)
 	notify(msg);
 }
 
+// Leaves out files of pieces that are newer than this Disney Infinity game.
+static void drop_newer_pieces()
+{
+	static BYTE data[kInfFigureSize];
+	const int newest = infinity_newest_series();
+	if (newest >= 3)
+		return;
+	char folder[96], path[200];
+	figure_folder(kToyInfinity, folder, sizeof(folder));
+	int kept = 0;
+	for (int i = 0; i < s_files.count; i++)
+	{
+		_snprintf(path, sizeof(path), "%s\\%s", folder, s_files.names[i]);
+		path[sizeof(path) - 1] = 0;
+		if (read_figure(path, data, kInfFigureSize) && inf_series_for(InfinityBase::figure_number_of(data)) > newest)
+			continue;
+		if (kept != i)
+			memcpy(s_files.names[kept], s_files.names[i], sizeof(s_files.names[kept]));
+		kept++;
+	}
+	s_files.count = kept;
+}
+
 static void action_place(ToyKind kind)
 {
 	int pad = 0;
@@ -411,6 +434,8 @@ static void action_place(ToyKind kind)
 		return;
 
 	s_files.count = list_figure_files(kind, filter, s_files.names, 256);
+	if (kind == kToyInfinity)
+		drop_newer_pieces();
 	if (s_files.count == 0)
 	{
 		char folder[96], shown_folder[96];
@@ -626,7 +651,7 @@ static void action_create(ToyKind kind)
 		return;
 	s_matches.kind = kind;
 	s_matches.count = kind == kToySkylanders ? sky_search(query, s_matches.idx, 600) :
-	                  kind == kToyDimensions ? dim_search(query, s_matches.idx, 600) : inf_search(query, s_matches.idx, 600);
+	                  kind == kToyDimensions ? dim_search(query, s_matches.idx, 600) : inf_search(query, s_matches.idx, 600, infinity_newest_series());
 	if (!s_matches.count)
 	{
 		say(L"Create new figure", L"No figure matches that name.");

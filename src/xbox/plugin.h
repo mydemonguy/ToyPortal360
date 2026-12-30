@@ -5,6 +5,15 @@
 #include "kernel.h"
 #include "../core/toy_router.h"
 
+// How the character grid is put on screen (toyportal.ini: grid_draw).
+enum GridDraw
+{
+	kDrawOwn,    // the console shows our own copy of the picture; the game goes on
+	kDrawFreeze, // the game's picture stands still while the grid is open
+	kDrawLive,   // painted over the running game's picture (flickers)
+	kDrawModes
+};
+
 struct Config
 {
 	bool emulate;          // false = pass calls through to a real portal
@@ -13,6 +22,8 @@ struct Config
 	WORD combo;            // XINPUT_GAMEPAD_* buttons held together to open the menu
 	WORD grid_combo;       // ... and the character grid (0 = off)
 	bool grid_small;       // draw the grid at 1x (faster, smaller)
+	int grid_draw;         // how the grid gets on screen: GridDraw
+	int infinity_series;   // newest Disney Infinity series shown (0 = the game's own)
 	bool quick_move;       // LB+RB + d-pad moves the last grid figure (Dimensions)
 	DWORD status_interval_ms;
 	DWORD idle_result;     // XAM result returned when there is nothing to read
@@ -39,6 +50,8 @@ void log_flush();
 void storage_init();
 void config_defaults();
 void config_load();
+void config_save_grid_draw(); // remembers a way picked with the buttons
+int infinity_newest_series(); // the newest series this game may be offered
 int list_figure_files(ToyKind kind, const char* filter, char (*names)[48], int max);
 bool read_figure(const char* path, BYTE* out, DWORD size);
 bool write_figure(const char* path, const BYTE* data, DWORD size);

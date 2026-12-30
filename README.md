@@ -2,7 +2,9 @@
 
 A plugin for modded Xbox 360 consoles that fakes a **Skylanders Portal of Power**, a **LEGO Dimensions Toy Pad** or a **Disney Infinity Base**. You use figure files instead of the real hardware and toys, and pick them from an on-screen menu while you play. It works like the portal, toy pad and Infinity Base managers built into RPCS3.
 
-> **Status: working on a real Xbox 360 with Peer Pressure in LEGO Dimensions, Disney Infinity 3.0 and Skylanders Imaginators.** Figures are created, placed and played with, and the character grid (LB + RB + Y) works in all three. Newest and not yet tried on a console: the LEGO Dimensions pad lights, moving figures between pads, quick move for Master Builds, faster grid drawing, and vehicles made as real vehicle tags. Other Skylanders and Infinity games and the DashLaunch build use the same code but haven't been tried on a console yet; reports are welcome in Issues.
+> **Status: working on a real Xbox 360 with Peer Pressure in LEGO Dimensions, Disney Infinity 3.0 and Skylanders Imaginators.** Figures are created, placed and played with, and the character grid (LB + RB + Y) works in all three. Newest and not yet tried on a console: the LEGO Dimensions pad lights, moving figures between pads, quick move for Master Builds, faster grid drawing, and vehicles made as real vehicle tags. Other Skylanders games use the same code but haven't been tried on a console yet; reports are welcome in Issues.
+>
+> **RGH/JTAG:** Disney Infinity 1.0, 2.0 and 3.0 work on a real RGH console without Peer Pressure, through [a second copy of the game's .xex](#installing-on-rghjtag). The DashLaunch plugin build stopped that same console from starting, so don't begin with it.
 
 ## Screenshots
 
@@ -43,7 +45,7 @@ ToyPortal360 runs a background thread. When a game that imports these functions 
 
 ## Requirements
 
-- An RGH or JTAG Xbox 360 running DashLaunch, **or** a console with the Peer Pressure softmod. Peer Pressure doesn't support Corona or Winchester boards.
+- An RGH or JTAG Xbox 360, **or** a console with the Peer Pressure softmod. Peer Pressure doesn't support Corona or Winchester boards.
 - To build, either of:
   - the open-source [Xenon Forge](https://github.com/landaire/rust-xbox360) toolchain with clang/LLD (see below), or
   - Visual Studio 2010 with the Xbox 360 SDK (XDK).
@@ -85,7 +87,37 @@ The plugin loads at `0x9B000000` (`tools/forge/xex.toml`). If another plugin alr
 
 If your SDK setup doesn't like the project file, make a new "Xbox 360 DLL" project instead. Add every file in `src/core` and `src/xbox` (not `src/forge`), link `xboxkrnl.lib` and `xapilib.lib`, and give ImageXex the `xex.xml` file.
 
-## Installing on RGH/JTAG with DashLaunch
+## Installing on RGH/JTAG
+
+`tools/rgh/make_launcher.py` makes `default_toyportal.xex`: a second copy of a game's `default.xex` that loads the plugin and then starts the game. The original isn't changed, and nothing is added to DashLaunch. The full guide is `tools/rgh/HOW-TO-INSTALL.txt`; in short:
+
+1. Copy the **Peer Pressure** build to the console as `Hdd1:\ToyPortal\ToyPortal360.xex`.
+2. On a PC, make the second copy (Python 3.8+ and `pip install cryptography`). Give it the game's title update if the console has one:
+   ```
+   python3 tools/rgh/make_launcher.py default.xex --update tu0000000e_00000000 --key <retail XEX key>
+   ```
+   The key isn't included in this repository.
+3. Copy `default_toyportal.xex` next to the game's `default.xex` and start it from Aurora's File Manager. The game has to be extracted to a folder.
+4. Optional, for Disney Infinity in Aurora: copy `tools/rgh/ToyPortalCovers` to `Hdd1:\Aurora\User\Scripts\Utility\` and run **Toy Portal covers** once, so that the games' covers start this copy. Running it again can set them back.
+
+Tested on one RGH console with Aurora 0.7b:
+
+| Game | Title ID | Title update | Tried |
+|---|---|---|---|
+| Disney Infinity | `4256081E` | 3 (`tu0000001a`) | Characters, Starter and Toy Story in Space play sets, ability discs, toy discs |
+| Disney Infinity 2.0 | `4256082C` | none | Starting from the cover, the grid, placing pieces |
+| Disney Infinity 3.0 | `42560832` | 14 (`tu0000000e`) | Characters of all three series, two at once, the Inside Out play set, toy discs |
+
+How the copy is made:
+- **The title update is merged in.** The console applies an update's `default.xexp` in memory because of the file's name. A copy with another name isn't patched, but still gets the update's data files, and Disney Infinity 3.0 then crashed while setting up its shaders. The script applies the patch itself and checks the checksums of every block, page and header on the way.
+- **A small loader is added** (about 150 bytes, in the unused space after the game's code) and becomes the entry point. It calls `XexLoadImage` on the plugin and jumps to the game's real entry point, whether or not that worked. The plugin then hooks the game in `DllMain`, as it does under Peer Pressure.
+- **Page, image and header hashes are redone, the signature isn't.** That is why it needs a console that doesn't check it.
+
+The script and the repository contain no game files. Don't share the `.xex` files it makes: they are copies of the game.
+
+### As a DashLaunch plugin (not recommended)
+
+On the RGH console above, the DashLaunch build froze every start at the Xbox logo, before Aurora came up. Removing the plugin line fixed it. The original build and two with changes to when it hooks modules, how it checks their memory and which drive links it makes all froze, and the cause isn't known. Those changes aren't in this repository. If you want to try it, keep a way to edit `launch.ini` without starting the console normally.
 
 1. Copy `ToyPortal360.xex` to the console, for example `Hdd:\Plugins\ToyPortal360.xex`.
 2. Add it to DashLaunch's `launch.ini` under `[Plugins]`, using the first free `pluginN` slot:
@@ -164,6 +196,7 @@ Hold **LB + RB + Y** for a 4x4 grid of every figure the game knows, drawn over t
 - **Toy pad lights:** the real pad's lights matter in puzzles like Master Build ("place Wyldstyle on the purple glowing panels"). The footer shows the three pads' current colours (**Pad L C R**), and in the picker a lit pad has a border in its colour and its colour's name ("Left Purple").
 - Figures that are on the portal are green, with a white mark in the corner.
 - **B** closes the grid. The game doesn't see your buttons while the grid is open.
+- **Disney Infinity:** the grid and the menu offer only pieces the game knows: series 1.0 in the first game (105), 1.0 and 2.0 in the second (232), all 322 in the third. `infinity_series` overrides it. Play sets work only in the game they were made for, although later games list them.
 - Spots are picked for you, except for the Dimensions pad you choose. Infinity puts characters on Player 1, then Player 2, and other pieces where they belong. If every spot a piece can use is taken, **A** takes off the one that has been on longest, and the new one goes on in its place a moment later (so the game sees the old one leave first).
 
 #### Adding your own pictures
@@ -176,7 +209,17 @@ Toy Portal 360 doesn't ship any character pictures. You can add your own, for ex
 
 Squares without a picture look as before. A file the grid can't use is skipped, with the reason in `log.txt` (`Grid: picture ... skipped: ...`).
 
-The grid hooks the kernel's `VdSwap`, which every game calls to show a frame, and draws into that frame from a separate thread. If a game's picture is in a format it can't draw on, a message says so and the normal menu still works. It works on a console in LEGO Dimensions, Disney Infinity 3.0 and Skylanders Imaginators (720p). The game keeps drawing underneath, so the grid can look a little see-through; `grid_size = small` helps. See `log.txt` (lines starting `Grid:`) if it misbehaves.
+The grid hooks the kernel's `VdSwap`, which every game calls to show a frame, and draws into that frame from a separate thread. If a game's picture is in a format it can't draw on, a message says so and the normal menu still works. It works on a console in LEGO Dimensions, Disney Infinity 3.0 and Skylanders Imaginators (720p).
+
+There are three ways of showing it (`grid_draw`). Press the grid buttons again while the grid is open to switch between them; the choice is remembered in `grid_draw.txt`, which wins over `toyportal.ini`.
+
+| `grid_draw` | What it does |
+|---|---|
+| `freeze` (default) | The game's render thread waits in `VdSwap` while the grid is open, so the picture stands still and the grid doesn't flicker. The game reacts to what you placed when the grid closes. |
+| `own` | The console shows a copy of the picture with the grid on it, and the game goes on behind it. It needs about 4 MB of free memory while the grid is open, and falls back to `freeze` without it. |
+| `live` | The grid is drawn over the running game again and again, as in earlier versions. It flickers and can look see-through; `grid_size = small` helps. |
+
+`freeze` was used on a console for about half an hour of play in Disney Infinity 1.0 and 3.0, and in 2.0. `own` ran there only for moments at a time. Neither has been tried on a console in LEGO Dimensions or Skylanders. See `log.txt` (lines starting `Grid:`) if it misbehaves.
 
 ## Settings (`toyportal.ini`)
 
@@ -189,6 +232,8 @@ The plugin rereads this file every time a game starts.
 | `combo` | `LB+RB+BACK` | Buttons held to open the menu. Any of: LB RB BACK START UP DOWN LEFT RIGHT LS RS A B X Y. |
 | `grid_combo` | `LB+RB+Y` | Buttons held to open the character grid. `off` turns the grid off. |
 | `grid_size` | `big` | `small` draws the grid at 1x (half the size at 720p). It's four times less drawing, so less of the game shows through. |
+| `grid_draw` | `freeze` | How the grid is shown: `freeze`, `own` or `live` (see [Character grid](#character-grid-lb--rb--y)). |
+| `infinity_series` | `auto` | Disney Infinity: the newest series of pieces to offer. `auto` goes by the game; or `1`, `2`, `3`. |
 | `quick_move` | `on` | LEGO Dimensions: LB+RB + d-pad left / up / right moves the figure the grid last put on to that pad. `off` turns it off. |
 | `log` | `0` | `1` writes every portal packet to `log.txt`. |
 | `status_interval_ms` | `20` | Gap between idle Skylanders status packets. |
@@ -249,8 +294,11 @@ Run `tests/run_tests.sh`. It needs `g++` and Python 3 with the `cryptography` pa
    - It drives the menu, and checks figure files, the log and how threads end.
 
    - In `grid` mode it plays a game that swaps between two tiled 640x480 front buffers through a hooked `VdSwap`. It checks that all ten `VdSwap` arguments arrive, then opens the character grid and checks the grid's pixels in both buffers, that the game's controller reads are held back, and that A makes and places a figure, A again removes it, RB turns the page and B closes the grid.
+   - In `steady` mode it does the same for `freeze` and `own`, once for each Disney Infinity game. It looks at what is on screen 400 times in a row and expects the grid to be whole every time, checks that the game goes on or stands still as it should, that the Guide still gets its frames, that all memory is given back, and that the grid lists that game's own pieces.
 
    This runs the clang-built console code itself, including the runtime, `printf`, trampolines and hook entries. The one change is that qemu-ppc is 32-bit, so the 64-bit register saves in the entry wrappers become 32-bit ones. `tests/xex_run/check_infinity_file.py` decrypts the Infinity figure the binary created, using Python's own SHA-1 and AES.
+
+5. **The RGH launcher.** `tests/test_rgh_launcher.py` makes a small game, a `default.xexp` and a title update package of its own, and runs `tools/rgh/make_launcher.py` on them. It checks the merged result, the hashes and what is refused (wrong key, another version's update, damaged data, no room), and runs the finished image under QEMU to see the plugin load before the game starts.
 
 `tests/check_xbox_syntax.sh` type-checks the 360-only code against the stand-in SDK headers.
 

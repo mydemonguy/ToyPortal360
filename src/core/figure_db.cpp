@@ -100,11 +100,32 @@ int dim_search(const char* query, int* out, int max)
 	return n;
 }
 
-int inf_search(const char* query, int* out, int max)
+int inf_series_for(u32 number)
+{
+	for (int i = 0; i < COUNT_OF(kInfNames); i++)
+		if (kInfNames[i].number == number)
+			return kInfNames[i].series;
+	return 0;
+}
+
+int inf_newest_series(u32 title_id)
+{
+	switch (title_id)
+	{
+	case 0x4256081E: // Disney Infinity
+	case 0x42560824:
+		return 1;
+	case 0x4256082C: // Disney Infinity 2.0
+		return 2;
+	}
+	return 3;
+}
+
+int inf_search(const char* query, int* out, int max, int newest_series)
 {
 	int n = 0;
 	for (int i = 0; i < COUNT_OF(kInfNames) && n < max; i++)
-		if (contains_ci(kInfNames[i].name, query))
+		if (kInfNames[i].series <= newest_series && contains_ci(kInfNames[i].name, query))
 			out[n++] = i;
 	return n;
 }

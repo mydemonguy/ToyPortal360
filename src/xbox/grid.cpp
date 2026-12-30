@@ -7,9 +7,17 @@
 // How it draws: the game's import of the kernel's VdSwap (ordinal 0x25B,
 // arguments as in Xenia's xboxkrnl_video.cc) is hooked, so each frame we
 // learn where the picture about to be shown is and how it is laid out
-// (core/overlay.h). A thread copies the grid image onto the latest two
-// front buffers every few milliseconds while the grid is open; the game's
-// next frame covers it again once it closes. While it is open the game's
+// (core/overlay.h). Then one of three ways (toyportal.ini: grid_draw):
+//  own    - a copy of the game's picture is kept in our own memory with the
+//           grid drawn on it, and VdSwap is told to show that instead of the
+//           game's frame. The game goes on, nothing draws over the grid.
+//  freeze - the game's render thread waits in VdSwap while the grid is open,
+//           so the picture on screen stands still and the grid stays on it.
+//           Used by itself when there is no memory for a copy.
+//  live   - the grid is copied onto the latest two front buffers again and
+//           again while the game's GPU writes new frames there: it flickers.
+// The grid buttons pressed again while the grid is open switch between them.
+// While it is open the game's
 // controller reads (XamInputGetState and the keystroke functions) return
 // nothing, so the game does not react to the buttons used in the grid.
 //
@@ -29,12 +37,16 @@ enum
 	kOrdXamInputGetState = 0x191,
 	kOrdXamInputGetKeystroke = 0x193,
 	kOrdXamInputGetKeystrokeEx = 0x198,
-	kOrdVdSwap = 0x25B // xboxkrnl.exe
+	kOrdXamIsUIActive = 0x2EC,
+	kOrdVdSwap = 0x25B, // xboxkrnl.exe
+	kOrdMmAllocatePhysicalMemoryEx = 0xBA,
+	kOrdMmFreePhysicalMemory = 0xBD
 };
 static const DWORD kErrorEmpty = 0x10D2; // ERROR_EMPTY: no keystroke waiting
 
 #ifdef TOYPORTAL_FORGE
 #define CALL_REAL3(fn, a, b, c) tp_ccall((PVOID)(fn), (DWORD)(a), (DWORD)(b), (DWORD)(c), 0, 0, 0, 0)
+#define CALL_REAL6(fn, a, b, c, d, e, f) tp_ccall((PVOID)(fn), a, b, c, d, e, f, 0)
 extern "C" DWORD tp_entry_input_state(DWORD, DWORD, PVOID);
 extern "C" DWORD tp_entry_input_key(DWORD, DWORD, PVOID);
 extern "C" DWORD tp_entry_input_key_ex(PVOID, DWORD, PVOID);
@@ -42,13 +54,18 @@ extern "C" void tp_entry_vdswap();
 #define HOOK_ENTRY(forge_entry, hook) ((PVOID)forge_entry)
 #else
 typedef DWORD (*Call3_t)(DWORD, DWORD, DWORD);
+typedef DWORD (*Call6_t)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 #define CALL_REAL3(fn, a, b, c) ((Call3_t)(fn))((DWORD)(a), (DWORD)(b), (DWORD)(c))
+#define CALL_REAL6(fn, a, b, c, d, e, f) ((Call6_t)(fn))(a, b, c, d, e, f)
 #define HOOK_ENTRY(forge_entry, hook) ((PVOID)hook)
 #endif
 
 static PVOID s_real_state = NULL;
 static PVOID s_real_key = NULL;
 static PVOID s_real_key_ex = NULL;
+static PVOID s_real_ui_active = NULL;
+static PVOID s_real_alloc = NULL;
+static PVOID s_real_free = NULL;
 extern "C"
 {
 	// The real VdSwap; src/forge/forge.S jumps there after the hook.
@@ -104,18 +121,100 @@ static SwapRecord s_swaps[2];
 static volatile LONG s_swap_latest = 0;
 static volatile DWORD s_swap_count = 0;
 
+// freeze: the render thread waits in the hook while s_hold is set.
+static volatile bool s_hold = false;
+static volatile bool s_held = false;   // it is waiting now
+static volatile DWORD s_beat = 0;      // the grid thread is alive (GetTickCount)
+static const DWORD kBeatLimit = 20000;
+// How long the GPU gets to finish what the game sent it before it stopped.
+static const DWORD kGpuSettleMs = 60;
+
+// own: our copy of the picture.
+enum { kSnapIdle, kSnapWanted, kSnapCopying, kSnapDone };
+static volatile LONG s_snap = kSnapIdle; // the hook fills the copy on request
+static volatile bool s_redirect = false; // VdSwap shows the copy
+static volatile bool s_can_redirect = false;
+static DWORD s_own = 0;                // its address
+static DWORD s_own_size = 0;
+static DWORD s_copy_size = 0;          // bytes of a whole picture
+static SwapRecord s_own_like;          // the game's frames it stands in for
+
+static bool ui_active()
+{
+	return s_real_ui_active && (CALL_REAL3(s_real_ui_active, 0, 0, 0) & 0xFF) != 0;
+}
+
+static bool same_layout(const SwapRecord& a, const SwapRecord& b)
+{
+	return a.fetch[0] == b.fetch[0] && a.fetch[2] == b.fetch[2] && a.fetch[3] == b.fetch[3] &&
+		((a.fetch[1] ^ b.fetch[1]) & 0xFFF) == 0;
+}
+
+// Copies a whole picture, a 128-byte line at a time. Memory the GPU writes
+// may sit stale in the CPU's cache, so each line is dropped from it first.
+static void copy_picture(DWORD to, DWORD from, DWORD size)
+{
+	for (DWORD off = 0; off + 128 <= size; off += 128)
+	{
+#ifdef TOYPORTAL_FORGE
+		__asm__ volatile("dcbf 0, %0; sync" : : "b"(from + off) : "memory");
+#endif
+		volatile double* d = (volatile double*)(to + off);
+		const volatile double* s = (const volatile double*)(from + off);
+		for (int i = 0; i < 16; i += 4)
+		{
+			const double a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+			d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e;
+		}
+#ifdef TOYPORTAL_FORGE
+		__asm__ volatile("dcbf 0, %0" : : "b"(to + off) : "memory");
+#endif
+	}
+	__sync();
+}
+
 // VdSwap(buffer_ptr, fetch_ptr, unk2, unk3, unk4, frontbuffer_ptr,
 //        texture_format_ptr, color_space_ptr, width_ptr, height_ptr).
-// Runs on the game's render thread before the real VdSwap; only copies.
+// Runs on the game's render thread before the real VdSwap.
 extern "C" void HookVdSwapPre(DWORD, DWORD fetch_ptr, DWORD, DWORD, DWORD, DWORD frontbuffer_ptr)
 {
 	if (!s_watch_swaps || !fetch_ptr || !MmIsAddressValid((PVOID)fetch_ptr))
 		return;
+
+	// This frame isn't on screen yet, so what s_swaps holds is what shows.
+	if (s_hold && s_swap_count)
+	{
+		// The system's own windows (the Guide) need the game's frames to show.
+		while (s_hold && s_watch_swaps && !ui_active() && GetTickCount() - s_beat < kBeatLimit)
+		{
+			s_held = true;
+			Sleep(5);
+		}
+		s_held = false;
+	}
+	if (s_snap == kSnapWanted && s_swap_count)
+	{
+		s_snap = kSnapCopying;
+		Sleep(kGpuSettleMs);
+		copy_picture(s_own, s_swaps[s_swap_latest].address, s_copy_size);
+		s_snap = kSnapDone;
+	}
+
 	const LONG slot = s_swap_latest ^ 1; // the one the grid thread isn't reading
 	memcpy(s_swaps[slot].fetch, (const void*)fetch_ptr, sizeof(s_swaps[slot].fetch));
 	s_swaps[slot].address = frontbuffer_ptr && MmIsAddressValid((PVOID)frontbuffer_ptr) ? *(const u32*)frontbuffer_ptr : 0;
+	// Direct3D passes both from its stack, so they can be changed for this one
+	// call. Anywhere else they could be the texture itself: left alone.
+	DWORD here;
+	const DWORD sp = (DWORD)&here;
+	s_can_redirect = fetch_ptr - sp < 0x4000 && frontbuffer_ptr - sp < 0x4000 && s_swaps[slot].address != 0;
 	s_swap_latest = slot;
 	s_swap_count++;
+	if (s_redirect && s_can_redirect && same_layout(s_swaps[slot], s_own_like))
+	{
+		((u32*)fetch_ptr)[1] = s_swaps[slot].fetch[1] + (s_own - s_swaps[slot].address);
+		*(u32*)frontbuffer_ptr = s_own;
+	}
 }
 
 #ifndef TOYPORTAL_FORGE
@@ -133,6 +232,9 @@ void grid_hooks_resolve()
 	s_real_state = hooks_resolve_export("xam.xex", kOrdXamInputGetState);
 	s_real_key = hooks_resolve_export("xam.xex", kOrdXamInputGetKeystroke);
 	s_real_key_ex = hooks_resolve_export("xam.xex", kOrdXamInputGetKeystrokeEx);
+	s_real_ui_active = hooks_resolve_export("xam.xex", kOrdXamIsUIActive);
+	s_real_alloc = hooks_resolve_export("xboxkrnl.exe", kOrdMmAllocatePhysicalMemoryEx);
+	s_real_free = hooks_resolve_export("xboxkrnl.exe", kOrdMmFreePhysicalMemory);
 	tp_vdswap_real = hooks_resolve_export("xboxkrnl.exe", kOrdVdSwap);
 	log_line("Grid: VdSwap=%p XamInputGetState=%p GetKeystroke=%p GetKeystrokeEx=%p",
 		tp_vdswap_real, s_real_state, s_real_key, s_real_key_ex);
@@ -223,8 +325,11 @@ static void build_items(ToyKind kind)
 	else if (kind == kToyInfinity)
 	{
 		const InfName* t = inf_names(&n);
+		const int newest = infinity_newest_series();
 		for (int i = 0; i < n && s_item_count < kMaxItems; i++)
 		{
+			if (t[i].series > newest) // this game doesn't know it
+				continue;
 			GridItem& it = s_items[s_item_count++];
 			it.name = t[i].name; it.key = t[i].number; it.table = i; it.series = t[i].series;
 		}
@@ -966,6 +1071,153 @@ static void blit_all()
 static GridMenu s_menu;
 static GridInput s_input;
 
+// ---- getting it on screen -----------------------------------------------------
+
+static int s_draw = kDrawLive; // the way in use
+static bool s_steady = false;  // what is drawn stays: draw only what changes
+static const char* const kDrawNames[kDrawModes] = {"own picture", "frozen game", "over the game"};
+
+static bool wait_swaps(DWORD count, DWORD ms)
+{
+	const DWORD first = s_swap_count, start = GetTickCount();
+	while (s_swap_count - first < count)
+	{
+		if (GetTickCount() - start > ms)
+			return false;
+		Sleep(5);
+	}
+	return true;
+}
+
+// Has the hook fill our copy with the picture on screen.
+static bool take_snapshot()
+{
+	s_snap = kSnapWanted;
+	const DWORD start = GetTickCount();
+	while (s_snap != kSnapDone)
+	{
+		if (s_snap == kSnapWanted && GetTickCount() - start > 1500)
+		{
+			s_snap = kSnapIdle;
+			Sleep(20);
+			if (s_snap == kSnapIdle)
+				return false;
+		}
+		Sleep(2);
+	}
+	return true;
+}
+
+static bool start_own()
+{
+	if (!s_real_alloc || !s_real_free || !s_can_redirect)
+	{
+		log_line("Grid: own picture not possible in this game");
+		return false;
+	}
+	const SwapRecord like = s_targets[0].record;
+	// Large (64 KB) pages, like the game's own front buffers.
+	const DWORD size = (overlay_span(s_targets[0].surface) + 0xFFFF) & ~0xFFFFu;
+	if (s_own && s_own_size < size)
+		return false; // an earlier one couldn't be given back
+	if (!s_own)
+	{
+		s_own = CALL_REAL6(s_real_alloc, 0, size, 0x20000404 /* large pages, write-combined, read/write */, 0, 0xFFFFFFFF, 0x10000);
+		s_own_size = size;
+	}
+	if (!s_own)
+	{
+		log_line("Grid: no memory for our own picture (%u KB)", (unsigned)(size / 1024));
+		return false;
+	}
+	if (s_own >= 0xE0000000) // not where the display reads it from
+		return false;
+	s_copy_size = overlay_span(s_targets[0].surface);
+	const DWORD start = GetTickCount();
+	if (!take_snapshot())
+	{
+		log_line("Grid: the game shows no new frames to copy");
+		return false;
+	}
+	s_own_like = like;
+	SwapRecord r = like;
+	r.fetch[1] = like.fetch[1] + (s_own - like.address);
+	r.address = s_own;
+	memset(&s_targets[1], 0, sizeof(s_targets[1]));
+	prepare(s_targets[0], r);
+	log_line("Grid: own picture at %08X, copied in %u ms", (unsigned)s_own, (unsigned)(GetTickCount() - start));
+	return s_targets[0].usable;
+}
+
+static void free_own()
+{
+	if (!s_own)
+		return;
+	// It may still be on screen until the game has shown a few frames.
+	if (!wait_swaps(4, 1500))
+	{
+		log_line("Grid: own picture kept (no new frames)");
+		return;
+	}
+	Sleep(40);
+	CALL_REAL3(s_real_free, 0, s_own, 0);
+	s_own = 0;
+	s_own_size = 0;
+}
+
+static void stop_draw()
+{
+	s_redirect = false;
+	s_hold = false;
+	s_steady = false;
+	free_own();
+}
+
+// Puts the grid on screen the given way, or the nearest one that works.
+static void start_draw(int way)
+{
+	s_beat = GetTickCount();
+	s_draw = way;
+	if (way == kDrawOwn && !start_own())
+	{
+		free_own();
+		s_draw = kDrawFreeze;
+	}
+	if (s_draw == kDrawFreeze)
+	{
+		// Both of the game's pictures must be known first.
+		for (int i = 0; i < 4 && wait_swaps(1, 200); i++)
+			note_newest_swap();
+		s_hold = true;
+	}
+	s_steady = s_draw == kDrawOwn;
+	log_line("Grid: shown by way of %s", kDrawNames[s_draw]);
+}
+
+// Draws what s_image holds; `changed` says whether it is new.
+static void present(bool changed)
+{
+	s_beat = GetTickCount();
+	if (s_draw == kDrawFreeze)
+	{
+		if (s_held && !s_steady)
+		{
+			Sleep(kGpuSettleMs); // it has just stopped: let the GPU finish
+			note_newest_swap();
+			blit_all();
+			s_steady = s_held;
+			return;
+		}
+		if (!s_held)
+			s_steady = false;
+	}
+	if (changed || !s_steady)
+		blit_all();
+	if (s_draw == kDrawOwn && !s_redirect)
+		s_redirect = true;
+	Sleep(s_steady ? 8 : 1);
+}
+
 // Draws the current page into s_image. Returns a value that changes when
 // anything on screen would.
 static u32 render(bool draw)
@@ -1091,6 +1343,9 @@ static DWORD WINAPI grid_thread(LPVOID)
 	s_pic_page = -1;
 	memset(s_targets, 0, sizeof(s_targets));
 	s_problem[0] = 0;
+	s_draw = kDrawLive;
+	s_steady = false;
+	s_swap_count = 0;
 
 	XINPUT_STATE st;
 	s_input.reset(read_pad(&st));
@@ -1129,20 +1384,47 @@ static DWORD WINAPI grid_thread(LPVOID)
 	// First picture, then read which figure each file holds.
 	_snprintf(s_footer, sizeof(s_footer), "Reading your figure files...");
 	s_footer_until = GetTickCount() + 60000;
+	start_draw(g_config.grid_draw);
 	render(true);
-	blit_all();
+	present(true);
 	scan_files(kind);
 	s_footer[0] = 0;
 	u32 shown = render(true) + 1;
+	u16 before = read_pad(&st);
+	bool ui_before = false;
 
 	for (;;)
 	{
-		if (s_swap_count != seen)
+		if (s_swap_count != seen && s_draw != kDrawOwn)
 		{
 			seen = s_swap_count;
 			note_newest_swap();
 		}
+		// The system's windows draw on the picture shown, which is ours: take
+		// a clean one when they have gone.
+		const bool ui = s_draw == kDrawOwn && ui_active();
+		if (ui_before && !ui && s_draw == kDrawOwn)
+		{
+			take_snapshot();
+			shown = render(false) + 1;
+		}
+		ui_before = ui;
 		const u16 buttons = read_pad(&st);
+		if (g_config.grid_combo && (buttons & g_config.grid_combo) == g_config.grid_combo &&
+			(before & g_config.grid_combo) != g_config.grid_combo)
+		{
+			// The grid buttons again: the next way of drawing it, remembered.
+			g_config.grid_draw = (s_draw + 1) % kDrawModes;
+			stop_draw();
+			memset(s_targets, 0, sizeof(s_targets));
+			wait_swaps(1, 500);
+			note_newest_swap();
+			start_draw(g_config.grid_draw);
+			config_save_grid_draw();
+			footer("Drawing: %s", kDrawNames[s_draw]);
+			shown = render(false) + 1;
+		}
+		before = buttons;
 		const u16 pressed = s_input.update(buttons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, GetTickCount());
 		if (s_choosing)
 		{
@@ -1161,13 +1443,13 @@ static DWORD WINAPI grid_thread(LPVOID)
 			if (finish_pending(false))
 				shown = render(false) + 1;
 			const u32 now = render(false);
-			if (now != shown)
+			const bool changed = now != shown;
+			if (changed)
 			{
 				render(true);
 				shown = now;
 			}
-			blit_all();
-			Sleep(1);
+			present(changed);
 			continue;
 		}
 		const GridAction a = s_menu.press(pressed);
@@ -1181,16 +1463,15 @@ static DWORD WINAPI grid_thread(LPVOID)
 		if (finish_pending(false))
 			shown = render(false) + 1;
 		const u32 now = render(false);
-		if (now != shown)
+		const bool changed = now != shown;
+		if (changed)
 		{
 			render(true);
 			shown = now;
 		}
-		// Draw again straight away: the game's GPU keeps writing new frames
-		// over the buffers, and every pass that lands after it shows.
-		blit_all();
-		Sleep(1);
+		present(changed);
 	}
+	stop_draw(); // the game's own frames are back
 
 	// A swap still waiting goes on before the grid closes.
 	if (s_pending.active)

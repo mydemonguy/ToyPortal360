@@ -224,6 +224,27 @@ static u32 k_NtWriteFile(u32 h, void* ev, void* apc, void* ctx, u32* io, void* b
 }
 static u32 k_NtClose(u32 h) { close((int)h); return 0; }
 static u32 k_MmIsAddressValid(void* p) { return p != NULL; }
+/* Physical memory for the grid's own picture; g_alloc_fail: the game left none. */
+static volatile int g_alloc_fail, g_allocs, g_frees, g_ui_active;
+static u8* volatile g_own;
+static u32 g_own_size;
+static void* k_MmAllocatePhysicalMemoryEx(u32 type, u32 size, u32 protect, u32 lo, u32 hi, u32 align)
+{
+	(void)lo; (void)hi;
+	if (g_alloc_fail || type != 0 || protect != 0x20000404 || align != 0x10000 || (size & 0xFFFF))
+		return NULL;
+	g_allocs++;
+	g_own_size = size;
+	g_own = aligned_alloc(0x10000, size);
+	memset(g_own, 0x11, size);
+	return g_own;
+}
+static void k_MmFreePhysicalMemory(u32 type, void* p)
+{
+	(void)type;
+	if (p == g_own) { g_frees++; g_own = NULL; } /* kept mapped, so a late use shows as a wrong picture */
+}
+static u32 x_XamIsUIActive(void) { return g_ui_active; }
 
 static void* k_RtlImageXexHeaderField(void* base, u32 field)
 {
@@ -264,6 +285,8 @@ static u32 k_XexGetProcedureAddress(void* h, u32 ord, void** out)
 {
 	if (h == (void*)0x5678) /* xboxkrnl.exe: only the lookup function itself */
 	{
+		if (ord == 0xBA) { *out = (void*)k_MmAllocatePhysicalMemoryEx; return 0; }
+		if (ord == 0xBD) { *out = (void*)k_MmFreePhysicalMemory; return 0; }
 		if (ord == 0x25B) { *out = (void*)k_VdSwap; return 0; }
 		if (ord != 0x197) return 0xC0000139;
 		*out = (void*)k_XexGetProcedureAddress;
@@ -280,6 +303,7 @@ static u32 k_XexGetProcedureAddress(void* h, u32 ord, void** out)
 	case 0x191: f = (void*)x_XamInputGetState; break;
 	case 0x193: f = (void*)x_XamInputGetKeystroke; break;
 	case 0x198: f = (void*)x_XamInputGetKeystrokeEx; break;
+	case 0x2EC: f = (void*)x_XamIsUIActive; break;
 	}
 	*out = f;
 	return f ? 0 : 0xC0000225;
@@ -449,11 +473,16 @@ static u32 x_XamInputGetKeystrokeEx(u32* user, u32 flags, u8* key)
  * the test can check the hook passed everything through. */
 static volatile int g_swap_calls;
 static volatile u32 g_swap_args[10];
+static volatile u32 g_front, g_front_fetch;
 static void k_VdSwap(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9)
 {
 	const u32 a[10] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9};
 	for (int i = 0; i < 10; i++)
 		g_swap_args[i] = a[i];
+	/* The screen: what this frame shows. */
+	const u32* fetch = (const u32*)(uintptr_t)a1;
+	g_front_fetch = fetch[1] & 0xFFFFF000u;
+	g_front = *(const u32*)(uintptr_t)a5;
 	g_swap_calls++;
 }
 typedef struct { u32 result, length, context, event, routine, rctx, ext; } Overlapped;
@@ -860,6 +889,8 @@ static u8* g_fb[2];
 static u32 g_fb_addr[2];
 static u32 g_fetch[2][6] __attribute__((aligned(16)));
 static volatile int g_render, g_render_quit;
+static volatile int g_on_stack; /* like Direct3D: header and address handed over from the stack */
+static volatile u8 g_shade = 0x40;
 static DrawGame g_draw;
 
 typedef void (*VdSwapFn)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
@@ -881,7 +912,17 @@ static void* render_thread(void* arg)
 	{
 		if (!g_render) { usleep(5000); frame--; continue; }
 		const int i = frame & 1;
-		memset(g_fb[i], 0x40, FB_SPAN); /* the GPU resolving the game's picture */
+		memset(g_fb[i], g_shade, FB_SPAN); /* the GPU resolving the game's picture */
+		if (g_on_stack)
+		{
+			u32 fetch[6], addr = g_fb_addr[i];
+			memcpy(fetch, g_fetch[i], sizeof(fetch));
+			((VdSwapFn)(g_draw.stubs + 12))((u32)(uintptr_t)g_ring, (u32)(uintptr_t)fetch, 1, 2, 0xBEEF0001,
+				(u32)(uintptr_t)&addr, (u32)(uintptr_t)&g_fmt, (u32)(uintptr_t)&g_colorspace,
+				(u32)(uintptr_t)&g_w, (u32)(uintptr_t)&g_h);
+			usleep(16000);
+			continue;
+		}
 		((VdSwapFn)(g_draw.stubs + 12))((u32)(uintptr_t)g_ring, (u32)(uintptr_t)g_fetch[i], 1, 2, 0xBEEF0001,
 			(u32)(uintptr_t)&g_fb_addr[i], (u32)(uintptr_t)&g_fmt, (u32)(uintptr_t)&g_colorspace,
 			(u32)(uintptr_t)&g_w, (u32)(uintptr_t)&g_h);
@@ -988,8 +1029,162 @@ static void write_tpi(const char* xbox_path, int w, int h, u32 colour, const cha
 	fclose(f);
 }
 
+static void grid_ini(const char* text)
+{
+	char p[600];
+	host_path("TPHDD:\\ToyPortal\\toyportal.ini", p, sizeof(p));
+	for (char* c = p + strlen(g_root) + 1; *c; c++)
+		if (*c == '/') { *c = 0; mkdir(p, 0755); *c = '/'; }
+	FILE* f = fopen(p, "wb");
+	fputs(text, f);
+	fclose(f);
+}
+
+static void grid_frames(void)
+{
+	for (int i = 0; i < 2; i++)
+	{
+		g_fb[i] = aligned_alloc(4096, FB_SPAN);
+		g_fb_addr[i] = (u32)(uintptr_t)g_fb[i];
+		g_fetch[i][0] = (1u << 31) | ((FB_W / 32) << 22) | 2;
+		g_fetch[i][1] = 6 | (2u << 6) | (g_fb_addr[i] & 0xFFFFF000u);
+		g_fetch[i][2] = (FB_W - 1) | ((FB_H - 1) << 13);
+		g_fetch[i][3] = (2 | (1 << 3) | (0 << 6) | (3 << 9)) << 1;
+	}
+}
+static u32 shown_pixel(u32 x, u32 y) { return be32((u8*)(uintptr_t)g_front + tiled(x, y)); }
+
+/* What is on screen, looked at 400 times over a second and a half: how often
+ * the grid's title bar, first square's border and the game's corner are right. */
+static int steady_looks(u32 corner)
+{
+	int good = 0;
+	for (int i = 0; i < 400; i++)
+	{
+		good += shown_pixel(GX(4), GY(4)) == C_TITLE && shown_pixel(GX(7 - 1), GY(30 + 20)) == C_CURSOR &&
+			shown_pixel(GX(149 + 2), GY(30 + 50)) == C_CELL && shown_pixel(5, 5) == corner && g_front_fetch == (g_front & 0xFFFFF000u);
+		usleep(3700);
+	}
+	return good;
+}
+
+/* The steady ways of showing the grid, in a Disney Infinity game. */
+static int run_steady(u32 (*entry)(void*, u32, void*), u32 title, const char* figures)
+{
+	pthread_t rt;
+	u8 pkt[32], rp[32];
+	make_draw_game(&g_draw);
+	grid_frames();
+	grid_ini("log = 1\r\ngrid_draw = own\r\n");
+	g_exec_module = g_draw.ldr;
+	g_title_id = title;
+	g_on_stack = 1;
+	CHECK(entry((void*)(uintptr_t)g_base, 1, NULL) == 1);
+	memset(pkt, 0, 32);
+	static const u8 wake[] = {0x0B, 0x14, 0xFF, 0x11, 0x80, 0x00, 0x28, 0x63, 0x29, 0x20, 0x44, 0x69, 0x73, 0x6E, 0x65, 0x79, 0x20, 0x32, 0x30, 0x31, 0x33};
+	memcpy(pkt, wake, sizeof(wake));
+	CHECK(((u32 (*)(u32, u8*, u32))(g_draw.stubs + 4))(5, pkt, 32) == 0);
+	CHECK(draw_read(rp) == 32);
+	for (int i = 0; i < 300 && !note_contains("ready"); i++)
+		usleep(20000);
+	g_render = 1;
+	pthread_create(&rt, NULL, render_thread, NULL);
+	usleep(200000);
+
+	/* Own picture: the game goes on, the screen shows ours, every look. */
+	press(0x0100 | 0x0200 | 0x8000, 250);
+	CHECK(wait_log("Grid: shown by way of own picture", 5000));
+	CHECK(log_contains(figures));
+	usleep(400000);
+	CHECK(g_allocs == 1 && g_own && g_front == (u32)(uintptr_t)g_own);
+	int calls = g_swap_calls;
+	g_shade = 0x55; /* the game's picture changes: ours doesn't */
+	CHECK(steady_looks(0x40404040) == 400);
+	CHECK(g_swap_calls - calls > 30);
+	CHECK(fb_pixel(0, GX(4), GY(4)) != C_TITLE && fb_pixel(1, GX(4), GY(4)) != C_TITLE); /* the game's own untouched */
+	press(0x0008, 120); /* right: the cursor moves */
+	usleep(100000);
+	CHECK(shown_pixel(GX(149 - 1), GY(30 + 20)) == C_CURSOR);
+	press(0x0004, 120);
+	/* The Guide drew on it: a clean copy once it closes. */
+	g_ui_active = 1;
+	usleep(200000);
+	memset((void*)g_own, 0x99, 64 * 1024);
+	g_ui_active = 0;
+	usleep(400000);
+	CHECK(steady_looks(0x55555555) == 400);
+
+	/* The grid buttons again: frozen. The game stops, both pictures hold the grid. */
+	press(0x0100 | 0x0200 | 0x8000, 250);
+	CHECK(wait_log("Grid: shown by way of frozen game", 5000));
+	usleep(400000);
+	CHECK(g_frees == 1);
+	calls = g_swap_calls;
+	press(0x0100, 120); /* the buttons turned a page: back to the first */
+	press(0x0100, 120);
+	usleep(3300000); /* the message in the footer goes */
+	CHECK(steady_looks(0x55555555) == 400);
+	CHECK(g_swap_calls == calls);
+	g_ui_active = 1; /* the Guide needs the game's frames */
+	usleep(300000);
+	CHECK(g_swap_calls > calls + 5);
+	g_ui_active = 0;
+	usleep(300000);
+	calls = g_swap_calls;
+	CHECK(steady_looks(0x55555555) == 400 && g_swap_calls == calls);
+	press(0x2000, 120);
+	CHECK(wait_log("Grid closed (B)", 4000));
+	usleep(300000);
+	CHECK(g_swap_calls > calls + 5);
+	CHECK(shown_pixel(GX(4), GY(4)) == 0x55555555);
+
+	/* The pick is remembered; own again by way of "live"; no memory: frozen. */
+	u8 pick[1];
+	CHECK(file_bytes("TPHDD:\\ToyPortal\\grid_draw.txt", pick, 1) && pick[0] == '2');
+	press(0x0100 | 0x0200 | 0x8000, 250);
+	usleep(500000);
+	press(0x0100 | 0x0200 | 0x8000, 250);
+	CHECK(wait_log("Grid: shown by way of over the game", 4000));
+	g_alloc_fail = 1;
+	press(0x0100 | 0x0200 | 0x8000, 250);
+	CHECK(wait_log("Grid: no memory for our own picture", 4000));
+	usleep(400000);
+	calls = g_swap_calls;
+	usleep(300000);
+	CHECK(g_swap_calls == calls);
+	press(0x2000, 120);
+	usleep(800000);
+	CHECK(g_swap_calls > calls + 5);
+	CHECK(g_allocs == g_frees);
+
+	/* Opened and closed over and over: nothing leaks, the game always comes back. */
+	g_alloc_fail = 0;
+	press(0x0100 | 0x0200 | 0x8000, 250); /* own: remembered as picked */
+	usleep(500000);
+	press(0x2000, 120);
+	usleep(500000);
+	for (int i = 0; i < 6; i++)
+	{
+		press(0x0100 | 0x0200 | 0x8000, 200);
+		usleep(300000);
+		CHECK(g_own && g_front == (u32)(uintptr_t)g_own);
+		press(0x2000, 120);
+		usleep(500000);
+		CHECK(!g_own && (g_front == g_fb_addr[0] || g_front == g_fb_addr[1]) && shown_pixel(GX(4), GY(4)) == 0x55555555);
+	}
+	CHECK(g_allocs == g_frees);
+	g_render_quit = 1;
+	pthread_join(rt, NULL);
+	CHECK(entry((void*)(uintptr_t)g_base, 0, NULL) == 1);
+	usleep(200000);
+	CHECK(g_threads == 0);
+	printf("steady %08X: %d passed, %d failed\n", (unsigned)title, g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}
+
 static int run_grid(u32 (*entry)(void*, u32, void*))
 {
+	grid_ini("grid_draw = live\r\n"); /* the way that paints on the game's own pictures */
 	make_draw_game(&g_draw);
 	for (int i = 0; i < 2; i++)
 	{
@@ -1244,7 +1439,8 @@ int main(int argc, char** argv)
 	const int lookup = strcmp(argv[2], "lookup") == 0;
 	const int grid = strcmp(argv[2], "grid") == 0;
 	const int modules = strcmp(argv[2], "modules") == 0;
-	const int sideload = lookup || modules || grid || strcmp(argv[2], "sideload") == 0;
+	const int steady = strcmp(argv[2], "steady") == 0;
+	const int sideload = lookup || modules || grid || steady || strcmp(argv[2], "sideload") == 0;
 	g_in_title = sideload;
 	load_xex(argv[1]);
 	const Entry entry = (Entry)(uintptr_t)g_entry;
@@ -1252,6 +1448,8 @@ int main(int argc, char** argv)
 
 	if (grid)
 		return run_grid(entry);
+	if (steady)
+		return run_steady(entry, strtoul(argv[4], NULL, 16), argv[5]);
 
 	if (modules)
 	{

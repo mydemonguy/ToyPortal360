@@ -7,6 +7,7 @@
 //   ToyPortal\Infinity\*.bin     (320-byte Disney Infinity dumps)
 //   ToyPortal\log.txt
 #include "plugin.h"
+#include "../core/figure_db.h"
 #include <stdio.h>
 
 char g_root[64] = "";
@@ -140,6 +141,15 @@ static const char kDefaultIni[] =
 	"; less of the game shows through it.\r\n"
 	"grid_size = big\r\n"
 	"\r\n"
+	"; freeze = steady grid, the game stands still meanwhile. own = steady grid,\r\n"
+	"; the game goes on behind it. live = the old way (flickers). Pressing the\r\n"
+	"; grid buttons again while the grid is open switches between the three.\r\n"
+	"grid_draw = freeze\r\n"
+	"\r\n"
+	"; Disney Infinity: newest pieces to offer. auto = what the game knows (first\r\n"
+	"; game 1.0 only, second 1.0 and 2.0, third all), or 1, 2, 3.\r\n"
+	"infinity_series = auto\r\n"
+	"\r\n"
 	"; LEGO Dimensions: with the grid closed, LB+RB + d-pad left / up / right\r\n"
 	"; moves the figure the grid last put on to the left / centre / right pad\r\n"
 	"; (for Master Builds). off turns it off.\r\n"
@@ -164,10 +174,18 @@ void config_defaults()
 	g_config.combo = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK;
 	g_config.grid_combo = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_Y;
 	g_config.grid_small = false;
+	g_config.grid_draw = kDrawFreeze;
+	g_config.infinity_series = 0;
 	g_config.quick_move = true;
 	g_config.status_interval_ms = 20;
 	g_config.idle_result = 0;
 	g_config.sky_wrap_len = 0;
+}
+
+static void grid_draw_path(char* out, int n)
+{
+	_snprintf(out, n, "%s\\grid_draw.txt", g_root);
+	out[n - 1] = 0;
 }
 
 void config_load()
@@ -224,6 +242,11 @@ void config_load()
 			g_config.quick_move = _stricmp(val, "off") != 0;
 		else if (strcmp(key, "grid_size") == 0)
 			g_config.grid_small = _stricmp(val, "small") == 0;
+		else if (strcmp(key, "grid_draw") == 0)
+			g_config.grid_draw = _stricmp(val, "own") == 0 ? kDrawOwn :
+			                     _stricmp(val, "live") == 0 ? kDrawLive : kDrawFreeze;
+		else if (strcmp(key, "infinity_series") == 0)
+			g_config.infinity_series = val[0] >= '1' && val[0] <= '3' ? val[0] - '0' : 0;
 		else if (strcmp(key, "log") == 0)
 			g_config.log_traffic = atoi(val) != 0;
 		else if (strcmp(key, "status_interval_ms") == 0)
@@ -233,6 +256,26 @@ void config_load()
 		else if (strcmp(key, "sky_wrap_len") == 0)
 			g_config.sky_wrap_len = _stricmp(val, "auto") == 0 ? 0 : strtoul(val, NULL, 0);
 	}
+
+	// A way of drawing picked with the buttons wins over the setting.
+	grid_draw_path(path, sizeof(path));
+	BYTE picked[4];
+	const DWORD n = read_small_file(path, picked, sizeof(picked));
+	if (n != kNoFile && n >= 1 && picked[0] >= '1' && picked[0] < '1' + kDrawModes)
+		g_config.grid_draw = picked[0] - '1';
+}
+
+void config_save_grid_draw()
+{
+	char path[96];
+	const BYTE digit = (BYTE)('1' + g_config.grid_draw);
+	grid_draw_path(path, sizeof(path));
+	write_figure(path, &digit, 1);
+}
+
+int infinity_newest_series()
+{
+	return g_config.infinity_series ? g_config.infinity_series : inf_newest_series(g_title_id);
 }
 
 // ---- figure files -----------------------------------------------------------
